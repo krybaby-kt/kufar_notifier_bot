@@ -1,0 +1,93 @@
+x-common-healthcheck: &common-healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 5
+
+x-common-volume: &common-volume
+  driver: local
+
+services:
+
+  postgres:
+    image: postgres:18-alpine
+    container_name: kufar_notifier_bot-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      <<: *common-healthcheck
+    networks:
+      - kufar_notifier_bot-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: kufar_notifier_bot-redis
+    # Pure in-memory cache — empty --save string disables RDB snapshots,
+    # --appendonly no disables AOF. The Kufar ad-details cache is
+    # rebuildable (just re-fetch on next miss), so persistence is dead
+    # weight here. ``tmpfs:/data`` overrides Docker's auto-attach of
+    # any prior named volume that might contain a stale RDB from an
+    # older Redis version (which would crash startup).
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      <<: *common-healthcheck
+    networks:
+      - kufar_notifier_bot-network
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: kufar_notifier_bot-migrate
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["poetry", "run", "alembic", "upgrade", "head"]
+    networks:
+      - kufar_notifier_bot-network
+    profiles:
+      - migrate
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: kufar_notifier_bot-bot
+    env_file:
+      - .env
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEBUG: ${DEBUG:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - kufar_notifier_bot-network
+
+volumes:
+  postgres_data:
+    <<: *common-volume
+
+networks:
+  kufar_notifier_bot-network:
+    driver: bridge
